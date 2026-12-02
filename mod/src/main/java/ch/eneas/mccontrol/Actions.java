@@ -112,8 +112,8 @@ final class Actions {
 					JsonObject o = new JsonObject();
 					o.addProperty("id", m.id());
 					o.addProperty("tick", m.tick());
-						o.addProperty("time", java.time.Instant.ofEpochMilli(m.time()).toString());
-						o.addProperty("timeMillis", m.time());
+					o.addProperty("time", java.time.Instant.ofEpochMilli(m.time()).toString());
+					o.addProperty("timeMillis", m.time());
 					o.addProperty("kind", m.kind());
 					o.addProperty("text", m.text());
 					array.add(o);
