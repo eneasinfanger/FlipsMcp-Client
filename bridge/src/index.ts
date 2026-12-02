@@ -4,31 +4,24 @@ import { z } from "zod";
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
 
 const PORT = process.env.FLIPSMCP_PORT ?? "25580";
 const URL = `http://127.0.0.1:${PORT}/command`;
-const HERE = dirname(fileURLToPath(import.meta.url));
 const GRADLEW = process.platform === "win32" ? "gradlew.bat" : "gradlew";
 const hasGradlew = (dir: string) => existsSync(join(dir, GRADLEW));
 
-/**
- * Project whose `runClient` task launch_game starts: the projectDir argument, else MC_PROJECT_DIR,
- * else the directory the MCP client started the bridge in (the mod project you are working on),
- * else this repository's mod/ folder.
- */
+/** Project whose `runClient` task dev mode starts: the projectDir argument, else MC_PROJECT_DIR. No guessing. */
 function resolveProjectDir(arg?: string): string {
-  const candidates = [arg, process.env.MC_PROJECT_DIR, process.cwd(), resolve(HERE, "..", "..", "mod")];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    const dir = resolve(candidate);
-    if (hasGradlew(dir)) return dir;
-    if (candidate === arg || candidate === process.env.MC_PROJECT_DIR) {
-      throw new Error(`No ${GRADLEW} in ${dir}. Pass projectDir pointing at the Gradle project that has the runClient task.`);
-    }
+  const candidate = arg ?? process.env.MC_PROJECT_DIR;
+  if (!candidate) {
+    throw new Error("No game to launch configured. Pass `command` (or set MC_CLIENT_COMMAND) to start a normal Fabric client, or `projectDir` (or set MC_PROJECT_DIR) to run a mod project's runClient.");
   }
-  throw new Error(`Could not find a ${GRADLEW}. Pass projectDir or set MC_PROJECT_DIR.`);
+  const dir = resolve(candidate);
+  if (!hasGradlew(dir)) {
+    throw new Error(`No ${GRADLEW} in ${dir}. Pass projectDir pointing at the Gradle project that has the runClient task.`);
+  }
+  return dir;
 }
 const LAUNCH_LOG = join(tmpdir(), "flipsmcp-game.log");
 
@@ -43,7 +36,7 @@ async function send(body: Record<string, unknown>, timeoutMs = 130_000): Promise
     });
   } catch {
     throw new Error(
-      `Cannot reach the Minecraft client at ${URL}. Is the game running with the FlipsMcp Client mod? (launch_game starts it.)`,
+      `Cannot reach the Minecraft client at ${URL}. Is the game running with the FlipsMcp Client mod (dev client or a normal Fabric client with the mod jar installed)? (launch_game starts it.)`,
     );
   }
   const json: any = await res.json();
@@ -276,26 +269,43 @@ server.registerTool(
   "launch_game",
   {
     description:
-      "Start the Minecraft dev client (`gradlew runClient`; project dir is the projectDir argument, else MC_PROJECT_DIR, else the bridge's working directory if it has a gradlew, else this repository's mod/) and wait until the control server answers. Pass `world` (a singleplayer world folder name, letters/digits/space/_.-) to jump straight into it. Returns the state, or the end of the launch log if the game died. Does nothing if a client already answers.",
+      "Start Minecraft with the FlipsMcp mod and wait until the control server answers. Two modes: \"dev\" runs `gradlew runClient` of a mod project (project dir is the projectDir argument, else MC_PROJECT_DIR; required, there is no default); \"client\" starts a normal Fabric client (with the mod jar in its mods folder) by running a shell `command` (or MC_CLIENT_COMMAND), e.g. a Prism Launcher or custom java command line; `{world}` in it is replaced by the world name. mode defaults to \"client\" if a command is given or MC_CLIENT_COMMAND is set, else \"dev\" (which errors unless projectDir or MC_PROJECT_DIR is set). `world` (singleplayer world folder name, letters/digits/space/_.-) jumps straight into a world (dev: always; client: only if the command contains {world}). Returns the state, or the end of the launch log if the game died. Does nothing if a client already answers.",
     inputSchema: {
+      mode: z.enum(["dev", "client"]).optional(),
+      command: z.string().optional(),
+      cwd: z.string().optional(),
       projectDir: z.string().optional(),
       world: z.string().regex(/^[A-Za-z0-9 _.\-]+$/).optional(),
       timeoutSeconds: z.number().int().min(10).max(900).optional(),
     },
   },
-  async ({ projectDir, world, timeoutSeconds }) => {
+  async ({ mode, command: clientCommand, cwd, projectDir, world, timeoutSeconds }) => {
     const existing = await tryState();
     if (existing) return text({ alreadyRunning: true, state: existing });
 
+    const template = clientCommand ?? process.env.MC_CLIENT_COMMAND;
+    const effectiveMode = mode ?? (template ? "client" : "dev");
+
     let dir: string;
-    try {
-      dir = resolveProjectDir(projectDir);
-    } catch (e) {
-      return text({ error: String((e as Error).message) });
+    let command: string;
+    const notes: string[] = [];
+    if (effectiveMode === "client") {
+      if (!template) {
+        return text({ error: "mode \"client\" needs a `command` argument or the MC_CLIENT_COMMAND environment variable." });
+      }
+      dir = resolve(cwd ?? process.env.MC_CLIENT_CWD ?? process.cwd());
+      if (world && !template.includes("{world}")) notes.push("world ignored: the command has no {world} placeholder");
+      command = template.replaceAll("{world}", world ?? "");
+    } else {
+      try {
+        dir = resolveProjectDir(projectDir);
+      } catch (e) {
+        return text({ error: String((e as Error).message) });
+      }
+      // Absolute, quoted path: a bare "gradlew.bat" is not found by cmd.exe when cwd is not on its search path.
+      command = `"${join(dir, GRADLEW)}" runClient --console=plain`;
+      if (world) command += ` --args="--quickPlaySingleplayer \\"${world}\\""`;
     }
-    // Absolute, quoted path: a bare "gradlew.bat" is not found by cmd.exe when cwd is not on its search path.
-    let command = `"${join(dir, GRADLEW)}" runClient --console=plain`;
-    if (world) command += ` --args="--quickPlaySingleplayer \\"${world}\\""`;
 
     const fd = openSync(LAUNCH_LOG, "w");
     childExit = undefined;
@@ -308,12 +318,14 @@ server.registerTool(
     const deadline = Date.now() + (timeoutSeconds ?? 240) * 1000;
     while (Date.now() < deadline) {
       await sleep(2000);
-      if (childExit) {
-        return text({ error: "game exited during launch", exit: childExit, log: tailOfLaunchLog() });
+      // Launchers may hand off to the game and exit cleanly; only a failure counts as the game dying.
+      const exited = childExit as { code: number | null; signal: string | null } | undefined;
+      if (exited && !(effectiveMode === "client" && exited.code === 0)) {
+        return text({ error: "game exited during launch", exit: exited, log: tailOfLaunchLog() });
       }
       const state = await tryState();
       if (state && (world ? state.inWorld : state.screen !== "GenericMessageScreen")) {
-        return text({ launched: true, pid: child.pid, state });
+        return text({ launched: true, mode: effectiveMode, pid: child.pid, state, ...(notes.length ? { notes } : {}) });
       }
     }
     return text({ error: "timed out waiting for the game", log: tailOfLaunchLog() });

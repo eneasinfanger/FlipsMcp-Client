@@ -3,7 +3,7 @@
 	"id": "flipsmcp",
 	"version": "${version}",
 	"name": "FlipsMcp Client",
-	"description": "Dev tool: lets a local MCP bridge drive this client (keys, mouse, look, inventory, screenshots).",
+	"description": "Lets a local MCP bridge drive this client (keys, mouse, look, inventory, screenshots). Works in dev and normal Fabric clients; do not ship in public modpacks.",
 	"authors": ["Eneas"],
 	"license": "CC0-1.0",
 	"environment": "client",
