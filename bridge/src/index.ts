@@ -93,7 +93,7 @@ forward(
 forward(
   "get_chat",
   "get_chat",
-  "Messages the game printed, each with an id, the game tick it arrived at and a `kind`: \"chat\" (player chat), \"game\" (system/command feedback) or \"actionbar\" (overlay text above the hotbar). Pass `since` (a previous lastId) to get only newer ones.",
+  "Messages the game printed, each with an id, the game tick it arrived at, a wall-clock timestamp (`time` ISO UTC, `timeMillis` epoch ms) and a `kind`: \"chat\" (player chat), \"game\" (system/command feedback) or \"actionbar\" (overlay text above the hotbar). Pass `since` (a previous lastId) to get only newer ones.",
   { since: z.number().int().min(0).optional() },
 );
 

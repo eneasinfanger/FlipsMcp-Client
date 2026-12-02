@@ -68,7 +68,7 @@ final class Actions {
 	private record Delayed(int[] ticksLeft, Runnable task) {
 	}
 
-	private record Message(int id, int tick, String kind, String text) {
+	private record Message(int id, int tick, long time, String kind, String text) {
 	}
 
 	private static final List<Delayed> DELAYED = new ArrayList<>();
@@ -97,7 +97,7 @@ final class Actions {
 
 	static void recordMessage(String kind, String text) {
 		synchronized (MESSAGES) {
-			MESSAGES.addLast(new Message(nextMessageId++, tickCount, kind, text));
+			MESSAGES.addLast(new Message(nextMessageId++, tickCount, System.currentTimeMillis(), kind, text));
 			while (MESSAGES.size() > MAX_MESSAGES) {
 				MESSAGES.removeFirst();
 			}
