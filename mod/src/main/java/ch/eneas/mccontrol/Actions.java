@@ -1,40 +1,88 @@
 package ch.eneas.mccontrol;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mojang.blaze3d.platform.InputConstants;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Screenshot;
+import net.minecraft.client.gui.components.AbstractSelectionList;
+import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.events.ContainerEventHandler;
+import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.layouts.LayoutElement;
+import net.minecraft.client.gui.navigation.ScreenRectangle;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.gui.screens.worldselection.WorldSelectionList;
+import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.NonNullList;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.ContainerInput;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+import org.lwjgl.glfw.GLFW;
 
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.regex.Pattern;
 
-/** The commands the bridge can send. Everything here runs on the client thread. */
+/**
+ * The commands the bridge can send. Everything here runs on the client thread, at the start
+ * of a game tick, so several actions of one batch really happen in the same tick.
+ */
 final class Actions {
 	private Actions() {
 	}
 
+	/** Commands from the HTTP threads, drained at the start of the next client tick. */
+	static final ConcurrentLinkedQueue<Runnable> QUEUE = new ConcurrentLinkedQueue<>();
+
 	private record Delayed(int[] ticksLeft, Runnable task) {
 	}
 
+	private record Message(int id, int tick, String kind, String text) {
+	}
+
 	private static final List<Delayed> DELAYED = new ArrayList<>();
+	private static final Deque<Message> MESSAGES = new ArrayDeque<>();
+	private static final int MAX_MESSAGES = 500;
+	private static int nextMessageId = 1;
+	private static int tickCount;
 
 	static void tick(Minecraft client) {
+		tickCount++;
+		Runnable command;
+		while ((command = QUEUE.poll()) != null) {
+			command.run();
+		}
 		Iterator<Delayed> it = DELAYED.iterator();
 		List<Runnable> due = new ArrayList<>();
 		while (it.hasNext()) {
@@ -47,6 +95,39 @@ final class Actions {
 		due.forEach(Runnable::run);
 	}
 
+	static void recordMessage(String kind, String text) {
+		synchronized (MESSAGES) {
+			MESSAGES.addLast(new Message(nextMessageId++, tickCount, kind, text));
+			while (MESSAGES.size() > MAX_MESSAGES) {
+				MESSAGES.removeFirst();
+			}
+		}
+	}
+
+	private static JsonArray messagesSince(int sinceId) {
+		JsonArray array = new JsonArray();
+		synchronized (MESSAGES) {
+			for (Message m : MESSAGES) {
+				if (m.id() > sinceId) {
+					JsonObject o = new JsonObject();
+					o.addProperty("id", m.id());
+					o.addProperty("tick", m.tick());
+					o.addProperty("kind", m.kind());
+					o.addProperty("text", m.text());
+					array.add(o);
+				}
+			}
+		}
+		return array;
+	}
+
+	private static int lastMessageId() {
+		synchronized (MESSAGES) {
+			return nextMessageId - 1;
+		}
+	}
+
+	/** Runs the task at the start of a tick that is at least {@code ticks} ticks away. */
 	private static void after(int ticks, Runnable task) {
 		DELAYED.add(new Delayed(new int[]{Math.max(1, ticks)}, task));
 	}
@@ -57,6 +138,8 @@ final class Actions {
 			case "state" -> out.complete(state(client));
 			case "key" -> key(client, req, out);
 			case "mouse" -> mouse(client, req, out);
+			case "scroll" -> scroll(client, req, out);
+			case "type" -> type(client, req, out);
 			case "look" -> look(client, req, out);
 			case "select_slot" -> {
 				LocalPlayer player = requirePlayer(client);
@@ -64,6 +147,8 @@ final class Actions {
 				out.complete(ok());
 			}
 			case "click_slot" -> clickSlot(client, req, out);
+			case "get_screen" -> out.complete(screenInfo(client));
+			case "click_widget" -> clickWidget(client, req, out);
 			case "close_screen" -> {
 				LocalPlayer player = requirePlayer(client);
 				if (client.screen != null) {
@@ -75,18 +160,29 @@ final class Actions {
 				}
 				out.complete(ok());
 			}
-			case "chat" -> {
+			case "pause" -> {
 				requirePlayer(client);
-				String text = req.get("text").getAsString();
-				if (text.startsWith("/")) {
-					client.player.connection.sendCommand(text.substring(1));
-				} else {
-					client.player.connection.sendChat(text);
+				if (client.screen == null) {
+					client.pauseGame(false);
 				}
 				out.complete(ok());
 			}
+			case "chat" -> chat(client, req, out);
+			case "get_chat" -> {
+				JsonObject o = new JsonObject();
+				o.add("messages", messagesSince(req.has("since") ? req.get("since").getAsInt() : 0));
+				o.addProperty("lastId", lastMessageId());
+				out.complete(o);
+			}
+			case "get_log" -> out.complete(log(req));
+			case "entities" -> entities(client, req, out);
 			case "wait" -> after(req.get("ticks").getAsInt(), () -> out.complete(ok()));
+			case "batch" -> batch(client, req, out);
 			case "screenshot" -> screenshot(client, out);
+			case "quit" -> {
+				out.complete(ok());
+				client.stop();
+			}
 			default -> throw new IllegalArgumentException("unknown action: " + action);
 		}
 	}
@@ -97,6 +193,12 @@ final class Actions {
 		return o;
 	}
 
+	private static JsonObject error(Throwable t) {
+		JsonObject o = new JsonObject();
+		o.addProperty("error", String.valueOf(t));
+		return o;
+	}
+
 	private static LocalPlayer requirePlayer(Minecraft client) {
 		if (client.player == null) {
 			throw new IllegalStateException("not in a world");
@@ -104,14 +206,18 @@ final class Actions {
 		return client.player;
 	}
 
+	// ---------------------------------------------------------------- state
+
 	private static JsonObject state(Minecraft client) {
 		JsonObject o = new JsonObject();
+		o.addProperty("tick", tickCount);
 		o.addProperty("inWorld", client.player != null);
 		o.addProperty("screen", client.screen == null ? null : client.screen.getClass().getSimpleName());
 		if (client.screen != null) {
 			o.addProperty("screenTitle", client.screen.getTitle().getString());
 		}
 		o.addProperty("mouseGrabbed", client.mouseHandler.isMouseGrabbed());
+		o.addProperty("paused", client.isPaused());
 		JsonObject window = new JsonObject();
 		window.addProperty("guiWidth", client.getWindow().getGuiScaledWidth());
 		window.addProperty("guiHeight", client.getWindow().getGuiScaledHeight());
@@ -120,18 +226,37 @@ final class Actions {
 		if (player == null) {
 			return o;
 		}
-		JsonObject pos = new JsonObject();
-		pos.addProperty("x", player.getX());
-		pos.addProperty("y", player.getY());
-		pos.addProperty("z", player.getZ());
-		o.add("pos", pos);
+		o.add("pos", vec(player.position()));
+		o.add("velocity", vec(player.getDeltaMovement()));
 		o.addProperty("yaw", player.getYRot());
 		o.addProperty("pitch", player.getXRot());
 		o.addProperty("health", player.getHealth());
 		o.addProperty("food", player.getFoodData().getFoodLevel());
 		o.addProperty("onGround", player.onGround());
-		if (client.hitResult != null) {
-			o.addProperty("crosshair", client.hitResult.getType().name());
+		o.addProperty("dimension", player.level().dimension().identifier().toString());
+		if (client.gameMode != null) {
+			o.addProperty("gameMode", client.gameMode.getPlayerMode().getName());
+		}
+		if (client.getSingleplayerServer() != null) {
+			o.addProperty("singleplayer", true);
+		}
+
+		HitResult hit = client.hitResult;
+		if (hit != null) {
+			JsonObject target = new JsonObject();
+			target.addProperty("type", hit.getType().name());
+			if (hit instanceof BlockHitResult block && hit.getType() == HitResult.Type.BLOCK) {
+				BlockPos pos = block.getBlockPos();
+				target.addProperty("x", pos.getX());
+				target.addProperty("y", pos.getY());
+				target.addProperty("z", pos.getZ());
+				target.addProperty("face", block.getDirection().getName());
+				target.addProperty("block", BuiltInRegistries.BLOCK
+						.getKey(client.level.getBlockState(pos).getBlock()).toString());
+			} else if (hit instanceof EntityHitResult entity) {
+				target.addProperty("entity", BuiltInRegistries.ENTITY_TYPE.getKey(entity.getEntity().getType()).toString());
+			}
+			o.add("target", target);
 		}
 
 		Inventory inventory = player.getInventory();
@@ -153,6 +278,14 @@ final class Actions {
 		return o;
 	}
 
+	private static JsonObject vec(Vec3 v) {
+		JsonObject o = new JsonObject();
+		o.addProperty("x", v.x);
+		o.addProperty("y", v.y);
+		o.addProperty("z", v.z);
+		return o;
+	}
+
 	/** Slot -1 is the off hand. */
 	private static void addItem(JsonArray items, int slot, ItemStack stack) {
 		if (stack.isEmpty()) {
@@ -165,30 +298,96 @@ final class Actions {
 		items.add(item);
 	}
 
+	// ------------------------------------------------------------- entities
+
+	/** side: "client" (default) or "server" (singleplayer only, what the server really has). */
+	private static void entities(Minecraft client, JsonObject req, CompletableFuture<JsonObject> out) {
+		LocalPlayer player = requirePlayer(client);
+		double radius = req.has("radius") ? req.get("radius").getAsDouble() : 32;
+		String side = req.has("side") ? req.get("side").getAsString() : "client";
+		if (side.equals("server")) {
+			MinecraftServer server = client.getSingleplayerServer();
+			if (server == null) {
+				throw new IllegalStateException("not in singleplayer");
+			}
+			server.execute(() -> {
+				try {
+					ServerPlayer serverPlayer = server.getPlayerList().getPlayer(player.getUUID());
+					if (serverPlayer == null) {
+						throw new IllegalStateException("server player not found");
+					}
+					out.complete(entityList(serverPlayer.level(), serverPlayer, radius));
+				} catch (Throwable t) {
+					out.completeExceptionally(t);
+				}
+			});
+		} else {
+			out.complete(entityList(client.level, player, radius));
+		}
+	}
+
+	private static JsonObject entityList(Level level, Entity center, double radius) {
+		JsonArray array = new JsonArray();
+		AABB box = center.getBoundingBox().inflate(radius);
+		for (Entity e : level.getEntities((Entity) null, box)) {
+			double dist = e.distanceTo(center);
+			if (dist > radius) {
+				continue;
+			}
+			JsonObject o = new JsonObject();
+			o.addProperty("type", BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString());
+			o.addProperty("id", e.getId());
+			o.addProperty("self", e == center);
+			o.addProperty("distance", dist);
+			o.add("pos", vec(e.position()));
+			o.add("velocity", vec(e.getDeltaMovement()));
+			array.add(o);
+		}
+		JsonObject o = new JsonObject();
+		o.add("entities", array);
+		return o;
+	}
+
+	// ----------------------------------------------------------- input
+
 	/**
 	 * key: a name like "key.keyboard.r" or "key.mouse.left". mode: tap (default), down or up.
 	 * With a screen open, keyboard keys go to the screen; otherwise they go to the key binds,
-	 * exactly as a real key press would.
+	 * exactly as a real key press would. modifiers: bit mask, 1 shift, 2 ctrl, 4 alt (for screens).
 	 */
 	private static void key(Minecraft client, JsonObject req, CompletableFuture<JsonObject> out) {
-		InputConstants.Key key = InputConstants.getKey(req.get("key").getAsString());
+		String name = req.get("key").getAsString();
+		InputConstants.Key key;
+		try {
+			key = InputConstants.getKey(name);
+		} catch (RuntimeException e) {
+			throw new IllegalArgumentException("unknown key name: " + name);
+		}
+		if (key == InputConstants.UNKNOWN || !key.getName().equals(name)) {
+			throw new IllegalArgumentException("unknown key name: " + name);
+		}
 		String mode = req.has("mode") ? req.get("mode").getAsString() : "tap";
 		int hold = req.has("ticks") ? req.get("ticks").getAsInt() : 2;
+		int mods = req.has("modifiers") ? req.get("modifiers").getAsInt() : 0;
+		boolean keyboard = key.getType() == InputConstants.Type.KEYSYM;
 
 		Runnable down = () -> {
-			if (client.screen != null && key.getType() == InputConstants.Type.KEYSYM) {
-				client.screen.keyPressed(new KeyEvent(key.getValue(), 0, 0));
+			if (client.screen != null && keyboard) {
+				client.screen.keyPressed(new KeyEvent(key.getValue(), 0, mods));
+			} else if (client.screen == null && key.getValue() == GLFW.GLFW_KEY_ESCAPE && keyboard) {
+				if (client.player != null) {
+					client.pauseGame(false);
+				}
 			} else {
-				InputConstants.Key k = key;
-				net.minecraft.client.KeyMapping.set(k, true);
-				net.minecraft.client.KeyMapping.click(k);
+				KeyMapping.set(key, true);
+				KeyMapping.click(key);
 			}
 		};
 		Runnable up = () -> {
-			if (client.screen != null && key.getType() == InputConstants.Type.KEYSYM) {
-				client.screen.keyReleased(new KeyEvent(key.getValue(), 0, 0));
+			if (client.screen != null && keyboard) {
+				client.screen.keyReleased(new KeyEvent(key.getValue(), 0, mods));
 			}
-			net.minecraft.client.KeyMapping.set(key, false);
+			KeyMapping.set(key, false);
 		};
 
 		switch (mode) {
@@ -210,20 +409,25 @@ final class Actions {
 		}
 	}
 
-	/** x/y are GUI-scaled coordinates (see window.guiWidth/guiHeight in state). Only for open screens. */
 	private static void mouse(Minecraft client, JsonObject req, CompletableFuture<JsonObject> out) {
-		Screen screen = client.screen;
-		if (screen == null) {
-			throw new IllegalStateException("no screen open; use key with key.mouse.left / key.mouse.right in-game");
-		}
 		double x = req.get("x").getAsDouble();
 		double y = req.get("y").getAsDouble();
 		String mode = req.has("mode") ? req.get("mode").getAsString() : "click";
 		int button = req.has("button") ? req.get("button").getAsInt() : 0;
-		MouseButtonEvent event = new MouseButtonEvent(x, y, new MouseButtonInfo(button, 0));
+		int mods = req.has("modifiers") ? req.get("modifiers").getAsInt() : 0;
+		mouseAt(client, x, y, mode.equals("click"), button, mods, out);
+	}
 
+	/** x/y are GUI-scaled coordinates (see window.guiWidth/guiHeight in state). Only for open screens. */
+	private static void mouseAt(Minecraft client, double x, double y, boolean click, int button, int mods,
+								CompletableFuture<JsonObject> out) {
+		Screen screen = client.screen;
+		if (screen == null) {
+			throw new IllegalStateException("no screen open; use key with key.mouse.left / key.mouse.right in-game");
+		}
+		MouseButtonEvent event = new MouseButtonEvent(x, y, new MouseButtonInfo(button, mods));
 		screen.mouseMoved(x, y);
-		if (mode.equals("click")) {
+		if (click) {
 			screen.mouseClicked(event, false);
 			after(1, () -> {
 				if (client.screen != null) {
@@ -234,6 +438,33 @@ final class Actions {
 		} else {
 			out.complete(ok());
 		}
+	}
+
+	/** Scrolls inside a screen at x/y, or changes the hotbar slot in-game (dy &gt; 0 = wheel up). */
+	private static void scroll(Minecraft client, JsonObject req, CompletableFuture<JsonObject> out) {
+		double dx = req.has("dx") ? req.get("dx").getAsDouble() : 0;
+		double dy = req.has("dy") ? req.get("dy").getAsDouble() : 0;
+		if (client.screen != null) {
+			double x = req.has("x") ? req.get("x").getAsDouble() : client.screen.width / 2.0;
+			double y = req.has("y") ? req.get("y").getAsDouble() : client.screen.height / 2.0;
+			client.screen.mouseMoved(x, y);
+			client.screen.mouseScrolled(x, y, dx, dy);
+		} else {
+			Inventory inventory = requirePlayer(client).getInventory();
+			int steps = (int) Math.signum(dy);
+			inventory.setSelectedSlot(Math.floorMod(inventory.getSelectedSlot() - steps, 9));
+		}
+		out.complete(ok());
+	}
+
+	/** Types text into the focused widget of the open screen (e.g. a world name box). */
+	private static void type(Minecraft client, JsonObject req, CompletableFuture<JsonObject> out) {
+		if (client.screen == null) {
+			throw new IllegalStateException("no screen open");
+		}
+		req.get("text").getAsString().codePoints()
+				.forEach(cp -> client.screen.charTyped(new CharacterEvent(cp)));
+		out.complete(ok());
 	}
 
 	/** yaw/pitch set absolute angles, dyaw/dpitch add to the current ones. */
@@ -259,6 +490,253 @@ final class Actions {
 		client.gameMode.handleContainerInput(player.containerMenu.containerId, slot, button, type, player);
 		out.complete(ok());
 	}
+
+	// --------------------------------------------------------------- chat
+
+	/** Sends a message or command and returns what the game printed in the next few ticks. */
+	private static void chat(Minecraft client, JsonObject req, CompletableFuture<JsonObject> out) {
+		LocalPlayer player = requirePlayer(client);
+		int since = lastMessageId();
+		int waitTicks = req.has("waitTicks") ? req.get("waitTicks").getAsInt() : 10;
+		String text = req.get("text").getAsString();
+		if (text.startsWith("/")) {
+			player.connection.sendCommand(text.substring(1));
+		} else {
+			player.connection.sendChat(text);
+		}
+		after(waitTicks, () -> {
+			JsonObject o = ok();
+			o.add("messages", messagesSince(since));
+			out.complete(o);
+		});
+	}
+
+	private static JsonObject log(JsonObject req) throws Exception {
+		int lines = req.has("lines") ? req.get("lines").getAsInt() : 50;
+		Pattern filter = req.has("filter") ? Pattern.compile(req.get("filter").getAsString()) : null;
+		Path file = FabricLoader.getInstance().getGameDir().resolve("logs").resolve("latest.log");
+		Deque<String> tail = new ArrayDeque<>();
+		for (String line : Files.readAllLines(file, java.nio.charset.StandardCharsets.UTF_8)) {
+			if (filter != null && !filter.matcher(line).find()) {
+				continue;
+			}
+			tail.addLast(line);
+			if (tail.size() > lines) {
+				tail.removeFirst();
+			}
+		}
+		JsonObject o = new JsonObject();
+		o.addProperty("log", String.join("\n", tail));
+		return o;
+	}
+
+	// ------------------------------------------------------------- screens
+
+	private static JsonObject screenInfo(Minecraft client) {
+		Screen screen = client.screen;
+		JsonObject o = new JsonObject();
+		if (screen == null) {
+			o.addProperty("screen", (String) null);
+			return o;
+		}
+		o.addProperty("screen", screen.getClass().getSimpleName());
+		o.addProperty("title", screen.getTitle().getString());
+		o.addProperty("guiWidth", screen.width);
+		o.addProperty("guiHeight", screen.height);
+
+		JsonArray widgets = new JsonArray();
+		List<GuiEventListener> found = widgetsOf(screen);
+		for (int i = 0; i < found.size(); i++) {
+			GuiEventListener w = found.get(i);
+			ScreenRectangle r = rect(w);
+			JsonObject j = new JsonObject();
+			j.addProperty("index", i);
+			j.addProperty("type", w.getClass().getSimpleName());
+			j.addProperty("label", label(w));
+			j.addProperty("x", r.left());
+			j.addProperty("y", r.top());
+			j.addProperty("width", r.width());
+			j.addProperty("height", r.height());
+			j.addProperty("centerX", r.left() + r.width() / 2);
+			j.addProperty("centerY", r.top() + r.height() / 2);
+			j.addProperty("active", !(w instanceof AbstractWidget aw) || aw.active);
+			j.addProperty("focused", w.isFocused());
+			if (w instanceof EditBox box) {
+				j.addProperty("value", box.getValue());
+			}
+			widgets.add(j);
+		}
+		o.add("widgets", widgets);
+
+		if (screen instanceof AbstractContainerScreen<?> container) {
+			try {
+				int left = intField(container, "leftPos");
+				int top = intField(container, "topPos");
+				JsonArray slots = new JsonArray();
+				for (Slot slot : container.getMenu().slots) {
+					JsonObject j = new JsonObject();
+					j.addProperty("slot", slot.index);
+					j.addProperty("centerX", left + slot.x + 8);
+					j.addProperty("centerY", top + slot.y + 8);
+					ItemStack stack = slot.getItem();
+					if (!stack.isEmpty()) {
+						j.addProperty("item", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+						j.addProperty("count", stack.getCount());
+					}
+					slots.add(j);
+				}
+				o.add("slots", slots);
+			} catch (ReflectiveOperationException e) {
+				o.addProperty("slotsError", e.toString());
+			}
+		}
+		return o;
+	}
+
+	private static int intField(Object target, String name) throws ReflectiveOperationException {
+		Field field = AbstractContainerScreen.class.getDeclaredField(name);
+		field.setAccessible(true);
+		return field.getInt(target);
+	}
+
+	/** All clickable things on the screen, flattened; list entries are only included when visible. */
+	private static List<GuiEventListener> widgetsOf(Screen screen) {
+		List<GuiEventListener> result = new ArrayList<>();
+		for (GuiEventListener child : screen.children()) {
+			collect(child, result, null);
+		}
+		return result;
+	}
+
+	private static void collect(GuiEventListener node, List<GuiEventListener> out, ScreenRectangle clip) {
+		if (node instanceof AbstractWidget widget && !widget.visible) {
+			return;
+		}
+		if (node instanceof ContainerEventHandler container && !(node instanceof EditBox)) {
+			ScreenRectangle inner = node instanceof AbstractSelectionList<?> ? rect(node) : clip;
+			for (GuiEventListener child : container.children()) {
+				collect(child, out, inner);
+			}
+			return;
+		}
+		ScreenRectangle r = rect(node);
+		if (r.width() <= 0 || r.height() <= 0) {
+			return;
+		}
+		if (clip != null && !clip.intersects(r)) {
+			return;
+		}
+		out.add(node);
+	}
+
+	private static ScreenRectangle rect(GuiEventListener node) {
+		if (node instanceof AbstractWidget w) {
+			return new ScreenRectangle(w.getX(), w.getY(), w.getWidth(), w.getHeight());
+		}
+		if (node instanceof LayoutElement e) {
+			return new ScreenRectangle(e.getX(), e.getY(), e.getWidth(), e.getHeight());
+		}
+		return node.getRectangle();
+	}
+
+	private static String label(GuiEventListener node) {
+		if (node instanceof AbstractWidget w) {
+			String message = w.getMessage().getString();
+			if (!message.isEmpty()) {
+				return message;
+			}
+		}
+		if (node instanceof WorldSelectionList.WorldListEntry entry) {
+			return entry.getLevelName();
+		}
+		try {
+			Object narration = node.getClass().getMethod("getNarration").invoke(node);
+			if (narration instanceof net.minecraft.network.chat.Component c) {
+				return c.getString();
+			}
+		} catch (ReflectiveOperationException ignored) {
+			// no narration; fall through
+		}
+		return "";
+	}
+
+	/** Clicks a widget found by label (case-insensitive; exact match preferred) or by index from get_screen. */
+	private static void clickWidget(Minecraft client, JsonObject req, CompletableFuture<JsonObject> out) {
+		if (client.screen == null) {
+			throw new IllegalStateException("no screen open");
+		}
+		List<GuiEventListener> found = widgetsOf(client.screen);
+		GuiEventListener target = null;
+		if (req.has("index")) {
+			int index = req.get("index").getAsInt();
+			if (index < 0 || index >= found.size()) {
+				throw new IllegalArgumentException("no widget with index " + index);
+			}
+			target = found.get(index);
+		} else {
+			String wanted = req.get("label").getAsString().toLowerCase();
+			for (GuiEventListener w : found) {
+				if (label(w).toLowerCase().equals(wanted)) {
+					target = w;
+					break;
+				}
+			}
+			if (target == null) {
+				for (GuiEventListener w : found) {
+					if (label(w).toLowerCase().contains(wanted)) {
+						target = w;
+						break;
+					}
+				}
+			}
+			if (target == null) {
+				throw new IllegalArgumentException("no widget labelled \"" + wanted + "\"");
+			}
+		}
+		ScreenRectangle r = rect(target);
+		int button = req.has("button") ? req.get("button").getAsInt() : 0;
+		mouseAt(client, r.left() + r.width() / 2.0, r.top() + r.height() / 2.0, true, button, 0, out);
+	}
+
+	// -------------------------------------------------------------- batch
+
+	/**
+	 * Runs several actions. Each step may have "delay": ticks after the previous step (default 0,
+	 * i.e. the same tick). Resolves with one result per step once all of them are done.
+	 */
+	private static void batch(Minecraft client, JsonObject req, CompletableFuture<JsonObject> out) {
+		List<CompletableFuture<JsonObject>> futures = new ArrayList<>();
+		int offset = 0;
+		for (JsonElement element : req.getAsJsonArray("steps")) {
+			JsonObject step = element.getAsJsonObject();
+			offset += step.has("delay") ? step.get("delay").getAsInt() : 0;
+			CompletableFuture<JsonObject> future = new CompletableFuture<>();
+			futures.add(future);
+			Runnable task = () -> {
+				try {
+					run(client, step, future);
+				} catch (Throwable t) {
+					future.complete(error(t));
+				}
+			};
+			if (offset <= 0) {
+				task.run();
+			} else {
+				after(offset, task);
+			}
+		}
+		CompletableFuture.allOf(futures.toArray(new CompletableFuture[0])).whenComplete((v, t) -> {
+			JsonArray results = new JsonArray();
+			for (CompletableFuture<JsonObject> f : futures) {
+				results.add(f.isCompletedExceptionally() ? error(new RuntimeException("step failed")) : f.join());
+			}
+			JsonObject o = new JsonObject();
+			o.add("results", results);
+			out.complete(o);
+		});
+	}
+
+	// ---------------------------------------------------------- screenshot
 
 	private static void screenshot(Minecraft client, CompletableFuture<JsonObject> out) {
 		Screenshot.takeScreenshot(client.getMainRenderTarget(), image -> {

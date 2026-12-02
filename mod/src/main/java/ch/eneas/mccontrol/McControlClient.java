@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.sun.net.httpserver.HttpServer;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.minecraft.client.Minecraft;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,7 +28,11 @@ public class McControlClient implements ClientModInitializer {
 
 	@Override
 	public void onInitializeClient() {
-		ClientTickEvents.END_CLIENT_TICK.register(Actions::tick);
+		ClientTickEvents.START_CLIENT_TICK.register(Actions::tick);
+		ClientReceiveMessageEvents.GAME.register((message, overlay) ->
+				Actions.recordMessage(overlay ? "actionbar" : "game", message.getString()));
+		ClientReceiveMessageEvents.CHAT.register((message, signed, sender, params, timestamp) ->
+				Actions.recordMessage("chat", message.getString()));
 
 		int port = Integer.parseInt(System.getProperty("mccontrol.port",
 				System.getenv().getOrDefault("MC_CONTROL_PORT", "25580")));
@@ -66,13 +71,13 @@ public class McControlClient implements ClientModInitializer {
 	private static JsonObject runOnClientThread(JsonObject request) throws Exception {
 		Minecraft client = Minecraft.getInstance();
 		CompletableFuture<JsonObject> future = new CompletableFuture<>();
-		client.execute(() -> {
+		Actions.QUEUE.add(() -> {
 			try {
 				Actions.run(client, request, future);
 			} catch (Throwable t) {
 				future.completeExceptionally(t);
 			}
 		});
-		return future.get(15, TimeUnit.SECONDS);
+		return future.get(120, TimeUnit.SECONDS);
 	}
 }
