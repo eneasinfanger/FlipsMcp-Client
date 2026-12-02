@@ -1,25 +1,35 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { spawn, type ChildProcess } from "node:child_process";
+import { closeSync, openSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const PORT = process.env.MC_CONTROL_PORT ?? "25580";
 const URL = `http://127.0.0.1:${PORT}/command`;
+const HERE = dirname(fileURLToPath(import.meta.url));
+/** Project whose `runClient` task launch_game starts. Override with MC_PROJECT_DIR or the projectDir argument. */
+const DEFAULT_PROJECT_DIR = process.env.MC_PROJECT_DIR ?? resolve(HERE, "..", "..", "mod");
+const LAUNCH_LOG = join(tmpdir(), "mc-control-game.log");
 
-async function send(body: Record<string, unknown>): Promise<any> {
+async function send(body: Record<string, unknown>, timeoutMs = 130_000): Promise<any> {
   let res: Response;
   try {
     res = await fetch(URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     throw new Error(
-      `Cannot reach the Minecraft client at ${URL}. Is the game running with the mc-control mod?`,
+      `Cannot reach the Minecraft client at ${URL}. Is the game running with the mc-control mod? (launch_game starts it.)`,
     );
   }
   const json: any = await res.json();
-  if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
+  if (!res.ok || json.error) throw new Error(json.error ?? `HTTP ${res.status}`);
   return json;
 }
 
@@ -27,109 +37,50 @@ const text = (value: unknown) => ({
   content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
 });
 
-const server = new McpServer({ name: "mc-control", version: "0.1.0" });
+const server = new McpServer({ name: "mc-control", version: "0.2.0" });
 
-server.registerTool(
+/** Registers a tool that forwards its arguments to the mod as `{action, ...args}`. */
+function forward<S extends z.ZodRawShape>(
+  name: string,
+  action: string,
+  description: string,
+  inputSchema: S,
+) {
+  const handler = async (args: any) => text(await send({ action, ...args }));
+  (server.registerTool as any).call(server, name, { description, inputSchema }, handler);
+}
+
+// ------------------------------------------------------------------ state
+
+forward(
   "get_state",
-  {
-    description:
-      "Player position, rotation, health, selected hotbar slot, inventory (slot -1 = off hand, 0-8 hotbar, 9-35 main), open screen, GUI size and crosshair target.",
-    inputSchema: {},
-  },
-  async () => text(await send({ action: "state" })),
+  "state",
+  "Player position, velocity, rotation, health, game mode, dimension, selected hotbar slot, inventory (slot -1 = off hand, 0-8 hotbar, 9-35 main), crosshair target (block position and id, or entity), open screen, GUI size, pause state and the game tick.",
+  {},
 );
 
-server.registerTool(
-  "press_key",
+forward(
+  "get_entities",
+  "entities",
+  'Entities around the player with type, position, velocity and distance. side "client" (default) is what the client knows; "server" asks the integrated server (singleplayer only) for what really exists, which differs when the client lags behind.',
   {
-    description:
-      'Press a key or mouse button by its Minecraft key name, e.g. "key.keyboard.r", "key.keyboard.space", "key.keyboard.left.shift", "key.mouse.left", "key.mouse.right". In-game it triggers the bound action; with a screen open, keyboard keys go to the screen. mode "tap" (default) holds for `ticks` game ticks (default 2), "down"/"up" hold and release manually.',
-    inputSchema: {
-      key: z.string(),
-      mode: z.enum(["tap", "down", "up"]).optional(),
-      ticks: z.number().int().min(1).max(200).optional(),
-    },
+    radius: z.number().min(1).max(256).optional(),
+    side: z.enum(["client", "server"]).optional(),
   },
-  async (args) => text(await send({ action: "key", ...args })),
 );
 
-server.registerTool(
-  "look",
-  {
-    description:
-      "Rotate the player. yaw/pitch set absolute angles (yaw 0 = south, 90 = west, 180 = north, -90 = east; pitch -90 up, 90 down). dyaw/dpitch turn relative to the current view.",
-    inputSchema: {
-      yaw: z.number().optional(),
-      pitch: z.number().optional(),
-      dyaw: z.number().optional(),
-      dpitch: z.number().optional(),
-    },
-  },
-  async (args) => text(await send({ action: "look", ...args })),
+forward(
+  "get_chat",
+  "get_chat",
+  "Messages the game printed (chat, system/command feedback, action bar), each with an id and the tick it arrived. Pass `since` (a previous lastId) to get only newer ones.",
+  { since: z.number().int().min(0).optional() },
 );
 
-server.registerTool(
-  "select_slot",
-  {
-    description: "Select a hotbar slot (0-8).",
-    inputSchema: { slot: z.number().int().min(0).max(8) },
-  },
-  async (args) => text(await send({ action: "select_slot", ...args })),
-);
-
-server.registerTool(
-  "click_slot",
-  {
-    description:
-      "Click a slot of the open container menu (the player inventory screen counts: 0 crafting result, 1-4 crafting, 5-8 armor, 9-35 main inventory, 36-44 hotbar, 45 off hand). type is PICKUP (default), QUICK_MOVE, SWAP (button = hotbar index 0-8), THROW, CLONE, QUICK_CRAFT or PICKUP_ALL.",
-    inputSchema: {
-      slot: z.number().int(),
-      button: z.number().int().optional(),
-      type: z
-        .enum(["PICKUP", "QUICK_MOVE", "SWAP", "CLONE", "THROW", "QUICK_CRAFT", "PICKUP_ALL"])
-        .optional(),
-    },
-  },
-  async (args) => text(await send({ action: "click_slot", ...args })),
-);
-
-server.registerTool(
-  "mouse",
-  {
-    description:
-      "Move the cursor and/or click inside an open screen, in GUI-scaled coordinates (get_state returns window.guiWidth/guiHeight). mode: click (default) or move. button: 0 left, 1 right, 2 middle. For in-game clicks use press_key with key.mouse.left / key.mouse.right.",
-    inputSchema: {
-      x: z.number(),
-      y: z.number(),
-      mode: z.enum(["click", "move"]).optional(),
-      button: z.number().int().min(0).max(7).optional(),
-    },
-  },
-  async (args) => text(await send({ action: "mouse", ...args })),
-);
-
-server.registerTool(
-  "close_screen",
-  { description: "Close the open screen or container, if any.", inputSchema: {} },
-  async () => text(await send({ action: "close_screen" })),
-);
-
-server.registerTool(
-  "chat",
-  {
-    description: 'Send a chat message, or a command if it starts with "/" (e.g. "/give @s ender_pearl 16").',
-    inputSchema: { text: z.string() },
-  },
-  async (args) => text(await send({ action: "chat", ...args })),
-);
-
-server.registerTool(
-  "wait",
-  {
-    description: "Wait for a number of game ticks (20 per second) before returning.",
-    inputSchema: { ticks: z.number().int().min(1).max(1200) },
-  },
-  async (args) => text(await send({ action: "wait", ...args })),
+forward(
+  "get_log",
+  "get_log",
+  "Last lines of the game's latest.log, optionally only lines matching a regular expression (use this for errors and stack traces).",
+  { lines: z.number().int().min(1).max(2000).optional(), filter: z.string().optional() },
 );
 
 server.registerTool(
@@ -138,6 +89,249 @@ server.registerTool(
   async () => {
     const { png } = await send({ action: "screenshot" });
     return { content: [{ type: "image" as const, data: png, mimeType: "image/png" }] };
+  },
+);
+
+// ------------------------------------------------------------------ input
+
+forward(
+  "press_key",
+  "key",
+  'Press a key or mouse button by its Minecraft key name, e.g. "key.keyboard.r", "key.keyboard.space", "key.keyboard.left.shift", "key.keyboard.escape" (opens the pause menu in-game), "key.mouse.left", "key.mouse.right". In-game it triggers the bound action; with a screen open, keyboard keys go to the screen. mode "tap" (default) holds for `ticks` game ticks (default 2), "down"/"up" hold and release manually. `modifiers` is a bit mask (1 shift, 2 ctrl, 4 alt) passed to screens. Unknown key names are an error.',
+  {
+    key: z.string(),
+    mode: z.enum(["tap", "down", "up"]).optional(),
+    ticks: z.number().int().min(1).max(200).optional(),
+    modifiers: z.number().int().min(0).max(15).optional(),
+  },
+);
+
+forward(
+  "look",
+  "look",
+  "Rotate the player. yaw/pitch set absolute angles (yaw 0 = south, 90 = west, 180 = north, -90 = east; pitch -90 up, 90 down). dyaw/dpitch turn relative to the current view.",
+  {
+    yaw: z.number().optional(),
+    pitch: z.number().optional(),
+    dyaw: z.number().optional(),
+    dpitch: z.number().optional(),
+  },
+);
+
+forward("select_slot", "select_slot", "Select a hotbar slot (0-8).", {
+  slot: z.number().int().min(0).max(8),
+});
+
+forward(
+  "scroll",
+  "scroll",
+  "Scroll the mouse wheel: inside an open screen at x/y (GUI coordinates, default centre), or in-game to change the hotbar slot (dy > 0 = wheel up = previous slot).",
+  {
+    dy: z.number(),
+    dx: z.number().optional(),
+    x: z.number().optional(),
+    y: z.number().optional(),
+  },
+);
+
+forward(
+  "click_slot",
+  "click_slot",
+  "Click a slot of the open container menu (the player inventory counts even without a screen: 0 crafting result, 1-4 crafting, 5-8 armor, 9-35 main inventory, 36-44 hotbar, 45 off hand). type is PICKUP (default), QUICK_MOVE, SWAP (button = hotbar index 0-8), THROW, CLONE, QUICK_CRAFT or PICKUP_ALL.",
+  {
+    slot: z.number().int(),
+    button: z.number().int().optional(),
+    type: z
+      .enum(["PICKUP", "QUICK_MOVE", "SWAP", "CLONE", "THROW", "QUICK_CRAFT", "PICKUP_ALL"])
+      .optional(),
+  },
+);
+
+forward("pause", "pause", "Open the pause menu (in-game, no screen open).", {});
+forward("close_screen", "close_screen", "Close the open screen or container, if any.", {});
+
+forward(
+  "chat",
+  "chat",
+  'Send a chat message, or a command if it starts with "/" (e.g. "/give @s ender_pearl 16"). Returns the messages the game printed in the following `waitTicks` ticks (default 10), which is where command errors and results show up.',
+  { text: z.string(), waitTicks: z.number().int().min(1).max(200).optional() },
+);
+
+forward(
+  "wait",
+  "wait",
+  "Wait for a number of game ticks (20 per second) before returning.",
+  { ticks: z.number().int().min(1).max(1200) },
+);
+
+forward(
+  "batch",
+  "batch",
+  'Run several actions with exact tick timing. `steps` is a list of action objects using the mod\'s action names (key, look, select_slot, click_slot, chat, mouse, click_widget, type, scroll, pause, close_screen, wait, ...) with their arguments, e.g. {"action":"key","key":"key.keyboard.r"}. Each step may have "delay": ticks after the previous step (default 0 = the same tick). Returns one result per step.',
+  {
+    steps: z
+      .array(z.object({ action: z.string(), delay: z.number().int().min(0).max(1200).optional() }).passthrough())
+      .min(1)
+      .max(100),
+  },
+);
+
+// ---------------------------------------------------------------- screens
+
+forward(
+  "get_screen",
+  "get_screen",
+  "Describe the open screen: its widgets (index, label, bounds, centre, active/focused, text box values) and, for inventories, every slot with its centre and item. Coordinates are GUI-scaled, as used by mouse.",
+  {},
+);
+
+forward(
+  "click_widget",
+  "click_widget",
+  'Click a widget of the open screen by its label (case-insensitive, exact match preferred, otherwise substring; world list entries are labelled with the world name) or by its index from get_screen.',
+  {
+    label: z.string().optional(),
+    index: z.number().int().min(0).optional(),
+    button: z.number().int().min(0).max(7).optional(),
+  },
+);
+
+forward(
+  "mouse",
+  "mouse",
+  "Move the cursor and/or click inside an open screen, in GUI-scaled coordinates. mode: click (default) or move. button: 0 left, 1 right, 2 middle. modifiers: 1 shift, 2 ctrl, 4 alt. For in-game clicks use press_key with key.mouse.left / key.mouse.right.",
+  {
+    x: z.number(),
+    y: z.number(),
+    mode: z.enum(["click", "move"]).optional(),
+    button: z.number().int().min(0).max(7).optional(),
+    modifiers: z.number().int().min(0).max(15).optional(),
+  },
+);
+
+forward(
+  "type_text",
+  "type",
+  "Type text into the focused widget of the open screen (click a text box first), e.g. a world name or the creative inventory search.",
+  { text: z.string() },
+);
+
+// ---------------------------------------------------------------- process
+
+let child: ChildProcess | undefined;
+let childExit: { code: number | null; signal: string | null } | undefined;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function tryState(): Promise<any | undefined> {
+  try {
+    return await send({ action: "state" }, 3000);
+  } catch {
+    return undefined;
+  }
+}
+
+function tailOfLaunchLog(lines = 25): string {
+  try {
+    return readFileSync(LAUNCH_LOG, "utf8").split(/\r?\n/).slice(-lines).join("\n");
+  } catch {
+    return "";
+  }
+}
+
+server.registerTool(
+  "launch_game",
+  {
+    description:
+      "Start the Minecraft dev client (`gradlew runClient` in projectDir; default MC_PROJECT_DIR or this repository's mod/) and wait until the control server answers. Pass `world` (a singleplayer world folder name, letters/digits/space/_.-) to jump straight into it. Returns the state, or the end of the launch log if the game died. Does nothing if a client already answers.",
+    inputSchema: {
+      projectDir: z.string().optional(),
+      world: z.string().regex(/^[A-Za-z0-9 _.\-]+$/).optional(),
+      timeoutSeconds: z.number().int().min(10).max(900).optional(),
+    },
+  },
+  async ({ projectDir, world, timeoutSeconds }) => {
+    const existing = await tryState();
+    if (existing) return text({ alreadyRunning: true, state: existing });
+
+    const dir = projectDir ?? DEFAULT_PROJECT_DIR;
+    const win = process.platform === "win32";
+    let command = `${win ? "gradlew.bat" : "./gradlew"} runClient --console=plain`;
+    if (world) command += ` --args="--quickPlaySingleplayer \\"${world}\\""`;
+
+    const fd = openSync(LAUNCH_LOG, "w");
+    childExit = undefined;
+    child = spawn(command, { cwd: dir, shell: true, stdio: ["ignore", fd, fd], windowsHide: true });
+    closeSync(fd);
+    child.on("exit", (code, signal) => {
+      childExit = { code, signal };
+    });
+
+    const deadline = Date.now() + (timeoutSeconds ?? 240) * 1000;
+    while (Date.now() < deadline) {
+      await sleep(2000);
+      if (childExit) {
+        return text({ error: "game exited during launch", exit: childExit, log: tailOfLaunchLog() });
+      }
+      const state = await tryState();
+      if (state && (world ? state.inWorld : state.screen !== "GenericMessageScreen")) {
+        return text({ launched: true, pid: child.pid, state });
+      }
+    }
+    return text({ error: "timed out waiting for the game", log: tailOfLaunchLog() });
+  },
+);
+
+server.registerTool(
+  "game_status",
+  {
+    description:
+      "Whether the client answers, whether the process started by launch_game is alive (or how it exited), and the end of its launch log if it died.",
+    inputSchema: {},
+  },
+  async () => {
+    const state = await tryState();
+    const running = !!child && !childExit;
+    return text({
+      reachable: !!state,
+      launchedByBridge: !!child,
+      processRunning: running,
+      exit: childExit,
+      ...(child && !running ? { log: tailOfLaunchLog() } : {}),
+    });
+  },
+);
+
+server.registerTool(
+  "quit_game",
+  {
+    description:
+      "Close the game cleanly (the mod calls Minecraft.stop, which saves the world). If the process started by launch_game is still alive afterwards it is killed; a client started by someone else is only asked to quit.",
+    inputSchema: {},
+  },
+  async () => {
+    try {
+      await send({ action: "quit" }, 5000);
+    } catch {
+      /* not reachable: maybe already gone */
+    }
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline && (await tryState())) await sleep(1000);
+    const stillUp = !!(await tryState());
+
+    let killed = false;
+    if (child && !childExit) {
+      await sleep(2000);
+      if (!childExit) {
+        if (process.platform === "win32") {
+          spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+        } else {
+          child.kill("SIGKILL");
+        }
+        killed = true;
+      }
+    }
+    return text({ stillAnswering: stillUp, killedLaunchedProcess: killed });
   },
 );
 
