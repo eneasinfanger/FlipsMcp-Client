@@ -531,12 +531,25 @@ final class Actions {
 
 	// --------------------------------------------------------------- chat
 
-	/** Sends a message or command and returns what the game printed in the next few ticks. */
+	/** Ticks at which chats were sent, oldest first, to attribute replies to the chat that caused them. */
+	private static final List<int[]> CHAT_SENDS = new ArrayList<>();
+	private static int chatSeq;
+
+	/**
+	 * Sends a message or command and returns what the game printed in the next few ticks. When
+	 * several chats overlap (e.g. in one batch), each printed message is returned only by the
+	 * most recently sent chat before it arrived, so no message shows up in two steps.
+	 */
 	private static void chat(Minecraft client, JsonObject req, CompletableFuture<JsonObject> out) {
 		LocalPlayer player = requirePlayer(client);
 		int since = lastMessageId();
-		int waitTicks = req.has("waitTicks") ? need(req, "waitTicks").getAsInt() : 10;
+		int waitTicks = req.has("waitTicks") ? req.get("waitTicks").getAsInt() : 10;
 		String text = need(req, "text").getAsString();
+		int seq = ++chatSeq;
+		CHAT_SENDS.add(new int[]{seq, tickCount});
+		if (CHAT_SENDS.size() > 200) {
+			CHAT_SENDS.remove(0);
+		}
 		if (text.startsWith("/")) {
 			player.connection.sendCommand(text.substring(1));
 		} else {
@@ -544,9 +557,26 @@ final class Actions {
 		}
 		after(waitTicks, () -> {
 			JsonObject o = ok();
-			o.add("messages", messagesSince(since));
+			JsonArray mine = new JsonArray();
+			for (JsonElement e : messagesSince(since)) {
+				if (owner(e.getAsJsonObject().get("tick").getAsInt()) == seq) {
+					mine.add(e);
+				}
+			}
+			o.add("messages", mine);
 			out.complete(o);
 		});
+	}
+
+	/** The latest chat sent at or before the given tick. */
+	private static int owner(int tick) {
+		int owner = -1;
+		for (int[] send : CHAT_SENDS) {
+			if (send[1] <= tick) {
+				owner = send[0];
+			}
+		}
+		return owner;
 	}
 
 	private static JsonObject log(JsonObject req) throws Exception {

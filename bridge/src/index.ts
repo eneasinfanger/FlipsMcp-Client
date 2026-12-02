@@ -178,7 +178,7 @@ forward("close_screen", "close_screen", "Close the open screen or container, if 
 forward(
   "chat",
   "chat",
-  'Send a chat message, or a command if it starts with "/" (e.g. "/give @s ender_pearl 16"). Returns the messages the game printed in the following `waitTicks` ticks (default 10), which is where command errors and results show up.',
+  'Send a chat message, or a command if it starts with "/" (e.g. "/give @s ender_pearl 16"). Returns the messages the game printed in the following `waitTicks` ticks (default 10), which is where command errors and results show up. If several chats are sent close together (e.g. in a batch), each message is returned by only one of them: the latest chat sent before it arrived.',
   { text: z.string(), waitTicks: z.number().int().min(1).max(200).optional() },
 );
 
