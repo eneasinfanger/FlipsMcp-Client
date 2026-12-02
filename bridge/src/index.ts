@@ -93,15 +93,19 @@ forward(
 forward(
   "get_chat",
   "get_chat",
-  "Messages the game printed (chat, system/command feedback, action bar), each with an id and the tick it arrived. Pass `since` (a previous lastId) to get only newer ones.",
+  "Messages the game printed, each with an id, the game tick it arrived at and a `kind`: \"chat\" (player chat), \"game\" (system/command feedback) or \"actionbar\" (overlay text above the hotbar). Pass `since` (a previous lastId) to get only newer ones.",
   { since: z.number().int().min(0).optional() },
 );
 
 forward(
   "get_log",
   "get_log",
-  "Last lines of the game's latest.log, optionally only lines matching a regular expression (use this for errors and stack traces).",
-  { lines: z.number().int().min(1).max(2000).optional(), filter: z.string().optional() },
+  "Last lines of the game's latest.log, optionally only lines matching a regular expression (use this for errors and stack traces). Set `maxLineLength` to truncate very long lines so big requests stay small.",
+  {
+    lines: z.number().int().min(1).max(2000).optional(),
+    filter: z.string().optional(),
+    maxLineLength: z.number().int().min(20).max(10000).optional(),
+  },
 );
 
 server.registerTool(
@@ -188,7 +192,7 @@ forward(
 forward(
   "batch",
   "batch",
-  'Run several actions with exact tick timing. `steps` is a list of action objects using the mod\'s action names (key, look, select_slot, click_slot, chat, mouse, click_widget, type, scroll, pause, close_screen, wait, ...) with their arguments, e.g. {"action":"key","key":"key.keyboard.r"}. Each step may have "delay": ticks after the previous step (default 0 = the same tick). Returns one result per step, each stamped with the game `tick`. Steps may also be `state` or `entities` (same arguments as get_entities, e.g. {"action":"entities","type":"ender_pearl","limit":1}) to sample the world at exact ticks; `wait` takes `ticks`. Anything time-sensitive belongs in ONE batch: the game keeps running between separate tool calls (100+ ticks can pass). A bad step reports its own error (with its step number) without stopping the others. Batches that are still running are cancelled when a new batch starts unless `cancelPrevious` is false; see cancel_batch.',
+  'Run several actions with exact tick timing. `steps` is a list of action objects using the mod\'s action names (key, look, select_slot, click_slot, chat, mouse, click_widget, type, scroll, pause, close_screen, wait, ...) with their arguments, e.g. {"action":"key","key":"key.keyboard.r"}. Each step may have "delay": ticks after the previous step (default 0 = the same tick). Returns one result per step, each stamped with the game `tick` at which that step finished (the same clock as `tick` in get_state and get_chat; the final `tick` is when the whole batch finished). For tick-precise physics work, freeze the world with the chat step {\"action\":\"chat\",\"text\":\"/tick freeze\"} and advance it with \"/tick step N\" (singleplayer; the tick counter here is the client tick and keeps running). Steps may also be `state` or `entities` (same arguments as get_entities, e.g. {"action":"entities","type":"ender_pearl","limit":1}) to sample the world at exact ticks; `wait` takes `ticks` and DOES delay the steps after it (a step starts at the sum of the delays and waits before it). Anything time-sensitive belongs in ONE batch: the game keeps running between separate tool calls (100+ ticks can pass). A bad step reports its own error (with its step number) without stopping the others. Batches that are still running are cancelled when a new batch starts unless `cancelPrevious` is false; see cancel_batch.',
   {
     cancelPrevious: z.boolean().optional(),
     steps: z
