@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,8 +10,26 @@ import { fileURLToPath } from "node:url";
 const PORT = process.env.MC_CONTROL_PORT ?? "25580";
 const URL = `http://127.0.0.1:${PORT}/command`;
 const HERE = dirname(fileURLToPath(import.meta.url));
-/** Project whose `runClient` task launch_game starts. Override with MC_PROJECT_DIR or the projectDir argument. */
-const DEFAULT_PROJECT_DIR = process.env.MC_PROJECT_DIR ?? resolve(HERE, "..", "..", "mod");
+const GRADLEW = process.platform === "win32" ? "gradlew.bat" : "gradlew";
+const hasGradlew = (dir: string) => existsSync(join(dir, GRADLEW));
+
+/**
+ * Project whose `runClient` task launch_game starts: the projectDir argument, else MC_PROJECT_DIR,
+ * else the directory the MCP client started the bridge in (the mod project you are working on),
+ * else this repository's mod/ folder.
+ */
+function resolveProjectDir(arg?: string): string {
+  const candidates = [arg, process.env.MC_PROJECT_DIR, process.cwd(), resolve(HERE, "..", "..", "mod")];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const dir = resolve(candidate);
+    if (hasGradlew(dir)) return dir;
+    if (candidate === arg || candidate === process.env.MC_PROJECT_DIR) {
+      throw new Error(`No ${GRADLEW} in ${dir}. Pass projectDir pointing at the Gradle project that has the runClient task.`);
+    }
+  }
+  throw new Error(`Could not find a ${GRADLEW}. Pass projectDir or set MC_PROJECT_DIR.`);
+}
 const LAUNCH_LOG = join(tmpdir(), "mc-control-game.log");
 
 async function send(body: Record<string, unknown>, timeoutMs = 130_000): Promise<any> {
@@ -62,9 +80,12 @@ forward(
 forward(
   "get_entities",
   "entities",
-  'Entities around the player with type, position, velocity and distance. side "client" (default) is what the client knows; "server" asks the integrated server (singleplayer only) for what really exists, which differs when the client lags behind.',
+  'Entities around the player with type, position, velocity and distance, nearest first, plus `total` matches and the game tick. Filter with `type` (substring of the entity id such as "ender_pearl", or a list of them), `excludeSelf` and `limit` to keep the output small. side "client" (default) is what the client knows; "server" asks the integrated server (singleplayer only) for what really exists, which differs when the client lags behind.',
   {
     radius: z.number().min(1).max(256).optional(),
+    type: z.union([z.string(), z.array(z.string())]).optional(),
+    limit: z.number().int().min(1).max(1000).optional(),
+    excludeSelf: z.boolean().optional(),
     side: z.enum(["client", "server"]).optional(),
   },
 );
@@ -160,20 +181,28 @@ forward(
 forward(
   "wait",
   "wait",
-  "Wait for a number of game ticks (20 per second) before returning.",
+  "Wait for a number of game ticks (20 per second) before returning. The argument is `ticks` (also inside a batch step).",
   { ticks: z.number().int().min(1).max(1200) },
 );
 
 forward(
   "batch",
   "batch",
-  'Run several actions with exact tick timing. `steps` is a list of action objects using the mod\'s action names (key, look, select_slot, click_slot, chat, mouse, click_widget, type, scroll, pause, close_screen, wait, ...) with their arguments, e.g. {"action":"key","key":"key.keyboard.r"}. Each step may have "delay": ticks after the previous step (default 0 = the same tick). Returns one result per step.',
+  'Run several actions with exact tick timing. `steps` is a list of action objects using the mod\'s action names (key, look, select_slot, click_slot, chat, mouse, click_widget, type, scroll, pause, close_screen, wait, ...) with their arguments, e.g. {"action":"key","key":"key.keyboard.r"}. Each step may have "delay": ticks after the previous step (default 0 = the same tick). Returns one result per step, each stamped with the game `tick`. Steps may also be `state` or `entities` (same arguments as get_entities, e.g. {"action":"entities","type":"ender_pearl","limit":1}) to sample the world at exact ticks; `wait` takes `ticks`. Anything time-sensitive belongs in ONE batch: the game keeps running between separate tool calls (100+ ticks can pass). A bad step reports its own error (with its step number) without stopping the others. Batches that are still running are cancelled when a new batch starts unless `cancelPrevious` is false; see cancel_batch.',
   {
+    cancelPrevious: z.boolean().optional(),
     steps: z
       .array(z.object({ action: z.string(), delay: z.number().int().min(0).max(1200).optional() }).passthrough())
       .min(1)
       .max(100),
   },
+);
+
+forward(
+  "cancel_batch",
+  "cancel_batch",
+  "Cancel all batches that are still running in the game (e.g. after an interrupted call). Their remaining steps are not executed. Keys already held down stay down: release them with press_key mode \"up\".",
+  {},
 );
 
 // ---------------------------------------------------------------- screens
@@ -243,7 +272,7 @@ server.registerTool(
   "launch_game",
   {
     description:
-      "Start the Minecraft dev client (`gradlew runClient` in projectDir; default MC_PROJECT_DIR or this repository's mod/) and wait until the control server answers. Pass `world` (a singleplayer world folder name, letters/digits/space/_.-) to jump straight into it. Returns the state, or the end of the launch log if the game died. Does nothing if a client already answers.",
+      "Start the Minecraft dev client (`gradlew runClient`; project dir is the projectDir argument, else MC_PROJECT_DIR, else the bridge's working directory if it has a gradlew, else this repository's mod/) and wait until the control server answers. Pass `world` (a singleplayer world folder name, letters/digits/space/_.-) to jump straight into it. Returns the state, or the end of the launch log if the game died. Does nothing if a client already answers.",
     inputSchema: {
       projectDir: z.string().optional(),
       world: z.string().regex(/^[A-Za-z0-9 _.\-]+$/).optional(),
@@ -254,9 +283,14 @@ server.registerTool(
     const existing = await tryState();
     if (existing) return text({ alreadyRunning: true, state: existing });
 
-    const dir = projectDir ?? DEFAULT_PROJECT_DIR;
-    const win = process.platform === "win32";
-    let command = `${win ? "gradlew.bat" : "./gradlew"} runClient --console=plain`;
+    let dir: string;
+    try {
+      dir = resolveProjectDir(projectDir);
+    } catch (e) {
+      return text({ error: String((e as Error).message) });
+    }
+    // Absolute, quoted path: a bare "gradlew.bat" is not found by cmd.exe when cwd is not on its search path.
+    let command = `"${join(dir, GRADLEW)}" runClient --console=plain`;
     if (world) command += ` --args="--quickPlaySingleplayer \\"${world}\\""`;
 
     const fd = openSync(LAUNCH_LOG, "w");
