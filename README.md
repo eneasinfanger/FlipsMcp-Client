@@ -31,8 +31,17 @@ The port can be changed with `MC_CONTROL_PORT` (set for both the game and the br
 
 ## Tools
 
-`get_state`, `press_key`, `look`, `select_slot`, `click_slot`, `mouse`, `close_screen`,
-`chat`, `wait`, `screenshot`. Key names are Minecraft's, e.g. `key.keyboard.r`, `key.mouse.right`.
+- **State:** `get_state`, `get_entities` (client or integrated-server side), `get_chat`, `get_log`, `screenshot`
+- **Input:** `press_key` (with modifiers), `look`, `select_slot`, `scroll`, `click_slot`, `mouse`, `type_text`, `pause`, `close_screen`
+- **Screens:** `get_screen` (widgets with labels and bounds, inventory slots with positions), `click_widget` (by label or index)
+- **Commands:** `chat` returns the messages the game printed in reply, so command errors are visible
+- **Timing:** `wait`, `batch` (several actions with per-step tick delays; same tick by default)
+- **Process:** `launch_game` (runs `gradlew runClient`, optionally straight into a world), `game_status`, `quit_game`
+
+Key names are Minecraft's, e.g. `key.keyboard.r`, `key.mouse.right`. All commands run at the start of a game tick.
+`launch_game` uses `MC_PROJECT_DIR` or its `projectDir` argument; the default is this repo's `mod/`.
+
+Known gaps: titles and subtitles are not captured by `get_chat`, and in-game mouse movement is only possible through `look`.
 
 ## Security
 
