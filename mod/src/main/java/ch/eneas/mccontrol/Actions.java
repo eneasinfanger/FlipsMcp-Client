@@ -551,12 +551,16 @@ final class Actions {
 
 	private static JsonObject log(JsonObject req) throws Exception {
 		int lines = req.has("lines") ? need(req, "lines").getAsInt() : 50;
+		int maxLength = req.has("maxLineLength") ? req.get("maxLineLength").getAsInt() : 0;
 		Pattern filter = req.has("filter") ? Pattern.compile(need(req, "filter").getAsString()) : null;
 		Path file = FabricLoader.getInstance().getGameDir().resolve("logs").resolve("latest.log");
 		Deque<String> tail = new ArrayDeque<>();
 		for (String line : Files.readAllLines(file, java.nio.charset.StandardCharsets.UTF_8)) {
 			if (filter != null && !filter.matcher(line).find()) {
 				continue;
+			}
+			if (maxLength > 0 && line.length() > maxLength) {
+				line = line.substring(0, maxLength) + "... [+" + (line.length() - maxLength) + " chars]";
 			}
 			tail.addLast(line);
 			if (tail.size() > lines) {
@@ -774,6 +778,14 @@ final class Actions {
 			int stepNumber = index++;
 			JsonObject step = element.getAsJsonObject();
 			offset += step.has("delay") ? need(step, "delay").getAsInt() : 0;
+			if (step.has("action") && step.get("action").getAsString().equals("wait")) {
+				// A wait step spaces out the steps after it, like a delay on the next step would.
+				// It finishes at the end of its wait, so the offset of later steps starts there.
+				int ticks = step.has("ticks") ? step.get("ticks").getAsInt() : -1;
+				if (ticks >= 0) {
+					offset += ticks;
+				}
+			}
 			CompletableFuture<JsonObject> future = new CompletableFuture<>();
 			futures.add(future);
 			future.thenAccept(result -> {
