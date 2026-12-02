@@ -4,7 +4,7 @@ plugins {
 
 loom {
 	mods {
-		"mccontrol" {
+		"flipsmcp" {
 			sourceSet sourceSets.main
 		}
 	}

@@ -1,4 +1,4 @@
-# minecraft-control
+# FlipsMcp-Client
 
 Lets an MCP client (e.g. Claude Code) drive a running Minecraft client: key and mouse
 input, looking around, hotbar/inventory clicks, chat/commands, state and screenshots.
@@ -20,14 +20,14 @@ cd mod && ./gradlew runClient
 cd bridge && npm install && npm run build
 
 # 3. register it with Claude Code
-claude mcp add mc-control -- node C:/Users/Eneas/Documents/minecraft-control/bridge/dist/index.js
+claude mcp add flipsmcp -- node C:/Users/Eneas/Documents/FlipsMcp-Client/bridge/dist/index.js
 ```
 
 To control your own mod in the same game, add this mod's jar to its dev run, e.g. in the
-other project's `build.gradle`: `dependencies { runtimeOnly files("<path>/mod/build/libs/mc-control-0.1.0.jar") }`
+other project's `build.gradle`: `dependencies { runtimeOnly files("<path>/mod/build/libs/flipsmcp-client-0.1.0.jar") }`
 (or use `include`/`modLocalRuntime` as your Loom version prefers).
 
-The port can be changed with `MC_CONTROL_PORT` (set for both the game and the bridge).
+The port can be changed with `FLIPSMCP_PORT` (set for both the game and the bridge).
 
 ## Tools
 

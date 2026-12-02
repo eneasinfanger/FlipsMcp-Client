@@ -1,14 +1,14 @@
 {
 	"schemaVersion": 1,
-	"id": "mccontrol",
+	"id": "flipsmcp",
 	"version": "${version}",
-	"name": "MC Control",
+	"name": "FlipsMcp Client",
 	"description": "Dev tool: lets a local MCP bridge drive this client (keys, mouse, look, inventory, screenshots).",
 	"authors": ["Eneas"],
 	"license": "CC0-1.0",
 	"environment": "client",
 	"entrypoints": {
-		"client": ["ch.eneas.mccontrol.McControlClient"]
+		"client": ["ch.eneas.flipsmcp.FlipsMcpClient"]
 	},
 	"depends": {
 		"fabricloader": ">=0.20.1",

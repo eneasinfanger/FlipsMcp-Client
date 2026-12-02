@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const PORT = process.env.MC_CONTROL_PORT ?? "25580";
+const PORT = process.env.FLIPSMCP_PORT ?? "25580";
 const URL = `http://127.0.0.1:${PORT}/command`;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const GRADLEW = process.platform === "win32" ? "gradlew.bat" : "gradlew";
@@ -30,7 +30,7 @@ function resolveProjectDir(arg?: string): string {
   }
   throw new Error(`Could not find a ${GRADLEW}. Pass projectDir or set MC_PROJECT_DIR.`);
 }
-const LAUNCH_LOG = join(tmpdir(), "mc-control-game.log");
+const LAUNCH_LOG = join(tmpdir(), "flipsmcp-game.log");
 
 async function send(body: Record<string, unknown>, timeoutMs = 130_000): Promise<any> {
   let res: Response;
@@ -43,7 +43,7 @@ async function send(body: Record<string, unknown>, timeoutMs = 130_000): Promise
     });
   } catch {
     throw new Error(
-      `Cannot reach the Minecraft client at ${URL}. Is the game running with the mc-control mod? (launch_game starts it.)`,
+      `Cannot reach the Minecraft client at ${URL}. Is the game running with the FlipsMcp Client mod? (launch_game starts it.)`,
     );
   }
   const json: any = await res.json();
@@ -55,7 +55,7 @@ const text = (value: unknown) => ({
   content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
 });
 
-const server = new McpServer({ name: "mc-control", version: "0.2.0" });
+const server = new McpServer({ name: "flipsmcp", version: "0.2.0" });
 
 /** Registers a tool that forwards its arguments to the mod as `{action, ...args}`. */
 function forward<S extends z.ZodRawShape>(

@@ -1,4 +1,4 @@
-package ch.eneas.mccontrol;
+package ch.eneas.flipsmcp;
 
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
@@ -20,10 +20,10 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Dev-only remote control for the client. Listens on 127.0.0.1 only and runs every
- * command on the client thread. Port: system property / env MC_CONTROL_PORT, default 25580.
+ * command on the client thread. Port: system property / env FLIPSMCP_PORT, default 25580.
  */
-public class McControlClient implements ClientModInitializer {
-	public static final Logger LOGGER = LoggerFactory.getLogger("mccontrol");
+public class FlipsMcpClient implements ClientModInitializer {
+	public static final Logger LOGGER = LoggerFactory.getLogger("flipsmcp");
 	private static final Gson GSON = new Gson();
 
 	@Override
@@ -34,12 +34,12 @@ public class McControlClient implements ClientModInitializer {
 		ClientReceiveMessageEvents.CHAT.register((message, signed, sender, params, timestamp) ->
 				Actions.recordMessage("chat", message.getString()));
 
-		int port = Integer.parseInt(System.getProperty("mccontrol.port",
-				System.getenv().getOrDefault("MC_CONTROL_PORT", "25580")));
+		int port = Integer.parseInt(System.getProperty("flipsmcp.port",
+				System.getenv().getOrDefault("FLIPSMCP_PORT", "25580")));
 		try {
 			HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 0);
 			server.setExecutor(Executors.newCachedThreadPool(runnable -> {
-				Thread thread = new Thread(runnable, "MC Control http");
+				Thread thread = new Thread(runnable, "FlipsMcp Client http");
 				thread.setDaemon(true);
 				return thread;
 			}));
@@ -62,9 +62,9 @@ public class McControlClient implements ClientModInitializer {
 				exchange.close();
 			});
 			server.start();
-			LOGGER.info("MC Control listening on http://127.0.0.1:{}/command", port);
+			LOGGER.info("FlipsMcp Client listening on http://127.0.0.1:{}/command", port);
 		} catch (IOException e) {
-			LOGGER.error("MC Control could not start on port {}", port, e);
+			LOGGER.error("FlipsMcp Client could not start on port {}", port, e);
 		}
 	}
 

@@ -1,4 +1,4 @@
-package ch.eneas.mccontrol;
+package ch.eneas.flipsmcp;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -860,7 +860,7 @@ final class Actions {
 	private static void screenshot(Minecraft client, CompletableFuture<JsonObject> out) {
 		Screenshot.takeScreenshot(client.getMainRenderTarget(), image -> {
 			try (image) {
-				Path file = Files.createTempFile("mccontrol", ".png");
+				Path file = Files.createTempFile("flipsmcp", ".png");
 				image.writeToFile(file);
 				byte[] bytes = Files.readAllBytes(file);
 				Files.deleteIfExists(file);
