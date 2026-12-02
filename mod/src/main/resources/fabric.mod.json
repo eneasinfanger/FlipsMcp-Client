@@ -1,0 +1,19 @@
+{
+	"schemaVersion": 1,
+	"id": "mccontrol",
+	"version": "${version}",
+	"name": "MC Control",
+	"description": "Dev tool: lets a local MCP bridge drive this client (keys, mouse, look, inventory, screenshots).",
+	"authors": ["Eneas"],
+	"license": "CC0-1.0",
+	"environment": "client",
+	"entrypoints": {
+		"client": ["ch.eneas.mccontrol.McControlClient"]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.1.2",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}
